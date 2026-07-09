@@ -1717,3 +1717,151 @@ let singleton = new function()
     };
 };
 ```
+
+## Hybrid / App 内嵌 H5
+
+App 通过 WebView 嵌入 H5 时，调起手机相册应优先使用标准 HTML 能力；仅在系统选择器无法满足业务（压缩、裁剪、来源限制等）时，再走 JSBridge 调用原生相册。
+
+### 优先方案：`input[type=file]`
+
+H5 侧使用标准文件选择控件即可触发系统相册 / 相机；**不要**默认依赖自定义 Bridge。
+
+``` html
+<!-- 仅从相册选图 -->
+<input id="album-input" type="file" accept="image/*" />
+
+<!-- 允许多选 -->
+<input id="album-input-multi" type="file" accept="image/*" multiple="multiple" />
+
+<!-- 直接调起相机拍照（部分机型仍会弹出「拍照 / 相册」） -->
+<input id="camera-input" type="file" accept="image/*" capture="environment" />
+```
+
+``` js
+const albumInput = document.getElementById("album-input");
+
+albumInput.addEventListener("change", function()
+{
+    const file = albumInput.files && albumInput.files[0];
+
+    if(!file)
+    {
+        return;
+    }
+
+    // 本地预览
+    const previewUrl = URL.createObjectURL(file);
+    // 上传可用 FormData + fetch / XMLHttpRequest
+    const formData = new FormData();
+
+    formData.append("file", file);
+});
+```
+
+注意：
+
+- 只选相册时**不要**写 `capture`；带 `capture` 会优先走相机
+- 必须在用户点击等手势回调里触发 `input.click()`，不要在异步回调里直接调起
+- `accept` 尽量写明确，如 `image/*` 或 `image/jpeg,image/png`
+- 隐藏原生 `input` 时，用自定义按钮代理点击，保证可访问性
+
+``` html
+<input id="album-input" class="visually-hidden" type="file" accept="image/*" />
+<button type="button" id="pick-album">选择图片</button>
+```
+
+``` js
+document.getElementById("pick-album").addEventListener("click", function()
+{
+    document.getElementById("album-input").click();
+});
+```
+
+### Android WebView 必备配置
+
+仅写 H5 不够：Android WebView **必须**实现文件选择回调，否则点击 `input[type=file]` 无反应。
+
+``` java
+webView.setWebChromeClient(new WebChromeClient()
+{
+    @Override
+    public boolean onShowFileChooser(
+        WebView webView,
+        ValueCallback<Uri[]> filePathCallback,
+        FileChooserParams fileChooserParams)
+    {
+        // 保存 callback，在 onActivityResult / Activity Result API 中回传 Uri[]
+        mFilePathCallback = filePathCallback;
+
+        Intent intent = fileChooserParams.createIntent();
+        startActivityForResult(intent, REQUEST_FILE_CHOOSER);
+
+        return true;
+    }
+});
+```
+
+同时确认：
+
+- 已申请并动态请求相册 / 存储相关权限（Android 13+ 使用 `READ_MEDIA_IMAGES`）
+- Android 7.0+ 使用 `FileProvider` 提供 `content://`，不要直接暴露 `file://`
+- 用户取消选择时，必须对 `ValueCallback` 回传 `null`，否则下次无法再次调起
+- 开启必要能力：`setJavaScriptEnabled(true)`、按需开启 DOM Storage
+
+### iOS WKWebView 注意点
+
+- 系统相册 / 相机权限需在 `Info.plist` 声明：`NSPhotoLibraryUsageDescription`、`NSCameraUsageDescription` 等
+- 一般无需像 Android 那样重写文件选择器；权限与 ATS（HTTPS）配置正确即可
+- 若业务强制走原生相册 UI，再通过 JSBridge 调用原生选图能力
+
+### 降级方案：JSBridge 调原生相册
+
+当需要统一裁剪、压缩、来源（仅相册 / 仅相机）、张数限制，或系统选择器在部分机型异常时，使用 Bridge。
+
+约定建议：
+
+- 方法名语义清晰，如 `NativeBridge.chooseImage`
+- 入参使用 JSON：`sourceType`、`count`、`sizeType` 等
+- 出参返回本地临时路径或可访问 URL，避免大图 base64 造成内存压力
+- H5 侧先探测 Bridge 是否存在，不存在则回退到 `input[type=file]`
+
+``` js
+function chooseImage(options)
+{
+    const bridge = window.NativeBridge;
+
+    if(bridge && typeof bridge.chooseImage === "function")
+    {
+        bridge.chooseImage(JSON.stringify(options));
+        return;
+    }
+
+    // 回退：标准文件选择
+    document.getElementById("album-input").click();
+}
+
+// 原生选图完成后回调 H5（由 App 注入调用）
+window.onNativeChooseImage = function(result)
+{
+    // result.files: [{ path, name, size, mimeType }]
+};
+```
+
+### 常见问题
+
+| 现象 | 常见原因 | 处理建议 |
+| --- | --- | --- |
+| 点击无反应（Android） | 未实现 `onShowFileChooser` | 补齐 WebChromeClient 文件选择回调 |
+| 只能拍照不能选相册 | 误加了 `capture` | 选相册场景去掉 `capture` |
+| 第二次无法再选 | 取消时未回调 `null` | 取消 / 失败路径必须清空 callback |
+| 权限弹窗后仍失败 | 未动态申请或被永久拒绝 | 引导用户去系统设置开启权限 |
+| 微信 / 第三方容器异常 | 容器限制了文件选择 | 使用容器提供的选图 API，或走 Bridge |
+
+### 推荐实践
+
+1. **默认走 `input[type=file]`**，保持 H5 与系统能力解耦
+2. **App 侧保证 WebView 文件选择链路完整**（尤其是 Android）
+3. **复杂选图体验再上 Bridge**，并保留 H5 标准方案作为兜底
+4. **选图后先压缩再上传**，控制体积与流量
+5. **在真机 Android / iOS 各测一遍**：单选、多选、取消、权限拒绝、再次选择
+```
