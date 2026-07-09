@@ -209,6 +209,51 @@ id 更加具体且应该尽量少使用，所以将它放在第二位。
 
 [这里](http://www.csszengarden.com/)有一个很好的文档结构供大家参考。
 
+## 移动端 H5
+
+### 调起手机相册
+
+App 内嵌 H5 页面需要选择手机相册图片时，优先使用浏览器标准的文件选择控件；
+这样页面可以同时兼容 iOS Safari、Android Chrome 以及支持文件选择的 App WebView。
+
+``` html
+<label for="album-picker">上传图片</label>
+<input
+    id="album-picker"
+    type="file"
+    accept="image/*"
+    multiple
+/>
+```
+
+``` js
+const albumPicker = document.getElementById("album-picker");
+
+albumPicker.addEventListener("change", function(event)
+{
+    const files = Array.from(event.target.files || []);
+
+    files.forEach(function(file)
+    {
+        if(!file.type.startsWith("image/"))
+        {
+            return;
+        }
+
+        // 后续可通过 FormData 上传，或使用 URL.createObjectURL(file) 做本地预览。
+    });
+});
+```
+
+需要只选择一张图片时，去掉 `multiple` 属性。需要更偏向拍照入口时，可增加 `capture` 属性；
+如果只希望用户从相册选择，不建议添加 `capture`，因为不同系统和 WebView 对该属性的表现并不完全一致。
+
+App WebView 侧需要开放系统文件选择能力，否则 H5 控件无法唤起相册：
+
+- iOS 需要保证 `WKWebView` 可以响应文件上传控件，并在 `Info.plist` 中配置相册相关权限说明；
+- Android 需要在 `WebChromeClient.onShowFileChooser` 中处理文件选择，并按系统版本申请相册或媒体读取权限；
+- 如果项目已经有 JSBridge，只在需要统一权限、压缩、裁剪或上传流程时封装 `chooseImage` 之类的桥方法，否则优先保留标准控件作为基础能力。
+
 ## CSS
 
 ### 缩进
