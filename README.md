@@ -209,6 +209,172 @@ id 更加具体且应该尽量少使用，所以将它放在第二位。
 
 [这里](http://www.csszengarden.com/)有一个很好的文档结构供大家参考。
 
+## 移动端 H5
+
+### 图片 EXIF 信息修改
+
+相册或拍照得到的图片常带有 EXIF 元数据（拍摄时间、设备型号、GPS 位置、Orientation 等）。  
+H5 上传前通常需要做两类处理：清除敏感信息，或按业务改写部分字段。
+
+优先按目标选择方案：
+
+- 只需要去隐私或修正方向：用 Canvas 重绘导出，EXIF 会被自然剥离；
+- 需要保留画质并精确改写 JPEG 字段：使用 `piexifjs` 等库读写 APP1 段。
+
+#### 清除 EXIF（隐私脱敏）
+
+Canvas 重编码会丢掉原图 EXIF，适合上传前去掉 GPS、设备等信息：
+
+``` js
+function stripExif(file)
+{
+    return new Promise(function(resolve, reject)
+    {
+        if(!file.type.startsWith("image/"))
+        {
+            reject(new Error("not an image"));
+            return;
+        }
+
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+
+        image.onload = function()
+        {
+            const canvas = document.createElement("canvas");
+            const context = canvas.getContext("2d");
+
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+            context.drawImage(image, 0, 0);
+
+            URL.revokeObjectURL(url);
+
+            canvas.toBlob(function(blob)
+            {
+                if(!blob)
+                {
+                    reject(new Error("canvas export failed"));
+                    return;
+                }
+
+                resolve(new File([blob], file.name.replace(/\.\w+$/, ".jpg"),
+                {
+                    type: "image/jpeg",
+                    lastModified: Date.now()
+                }));
+            }, "image/jpeg", 0.92);
+        };
+
+        image.onerror = function()
+        {
+            URL.revokeObjectURL(url);
+            reject(new Error("image load failed"));
+        };
+
+        image.src = url;
+    });
+}
+```
+
+注意：部分浏览器对带 Orientation 的 JPEG 会自动旋转显示，Canvas 导出结果可能与相册预览不一致；需要严格对齐方向时，先读取 Orientation 再按矩阵绘制。
+
+#### 改写 JPEG EXIF 字段
+
+需要保留原图像素、只改元数据时（例如写入业务时间、清除 GPS），可在 JPEG 二进制上操作：
+
+``` js
+// 依赖：piexifjs
+function arrayBufferToBinaryString(buffer)
+{
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    let binary = "";
+
+    for(let i = 0; i < bytes.length; i += chunkSize)
+    {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+
+    return binary;
+}
+
+function binaryStringToUint8Array(binary)
+{
+    const bytes = new Uint8Array(binary.length);
+
+    for(let i = 0; i < binary.length; i++)
+    {
+        bytes[i] = binary.charCodeAt(i);
+    }
+
+    return bytes;
+}
+
+async function updateJpegExif(file, patch)
+{
+    const buffer = await file.arrayBuffer();
+    const binary = arrayBufferToBinaryString(buffer);
+    let exifObj = {};
+
+    try
+    {
+        exifObj = piexif.load(binary);
+    }
+    catch(error)
+    {
+        exifObj =
+        {
+            "0th": {},
+            Exif: {},
+            GPS: {},
+            "1st": {},
+            thumbnail: null
+        };
+    }
+
+    if(patch.dateTime)
+    {
+        exifObj.Exif[piexif.ExifIFD.DateTimeOriginal] = patch.dateTime;
+        exifObj["0th"][piexif.ImageIFD.DateTime] = patch.dateTime;
+    }
+
+    if(patch.removeGps)
+    {
+        exifObj.GPS = {};
+    }
+
+    if(patch.imageDescription)
+    {
+        exifObj["0th"][piexif.ImageIFD.ImageDescription] = patch.imageDescription;
+    }
+
+    const exifBytes = piexif.dump(exifObj);
+    const nextBinary = piexif.insert(exifBytes, binary);
+
+    return new File([binaryStringToUint8Array(nextBinary)], file.name,
+    {
+        type: "image/jpeg",
+        lastModified: Date.now()
+    });
+}
+
+// 示例：清除定位，并改写拍摄时间
+// updateJpegExif(file,
+// {
+//     removeGps: true,
+//     dateTime: "2026:07:28 08:00:00",
+//     imageDescription: "user upload"
+// });
+```
+
+实践建议：
+
+- 仅 JPEG 适合直接改 EXIF；PNG / WebP 没有同等通用的 EXIF 写入路径，脱敏仍优先 Canvas 导出；
+- HEIC / HEIF 在浏览器端兼容性差，上传前尽量让原生侧转成 JPEG；
+- 不要在前端伪造用于鉴权或合规举证的拍摄时间 / GPS，敏感字段以服务端可信来源为准；
+- App WebView 若已有图片压缩桥方法，可在原生侧统一完成方向矫正和 EXIF 清理，H5 只接收处理后的结果。
+
 ## CSS
 
 ### 缩进
